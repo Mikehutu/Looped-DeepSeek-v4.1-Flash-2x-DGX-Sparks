@@ -93,6 +93,10 @@ worker_nfs() { local i=$1; shift; worker "$i" "docker run --rm --entrypoint '$1'
 # Also works with the documented PREPARE=0 / host-path NFS_VOLUME setup: do not create a volume here.
 worker_files_check() {
   local i=$1 out
+  local files=("$(model_in_container)/config.json" "/hf/$KIT_SUB/kit/MANIFEST" "/hf/$DATA_SUB/dsv41_token_map.json")
+  if declare -F loop_on >/dev/null 2>&1 && loop_on && [[ "${TF_DS_LOOP_DIR:-}" == /hf/* ]]; then
+    files+=("$TF_DS_LOOP_DIR/loop.json" "$TF_DS_LOOP_DIR/entry.safetensors" "$TF_DS_LOOP_DIR/core/adapter.safetensors" "$TF_DS_LOOP_DIR/coda/adapter.safetensors")
+  fi
   if out=$(worker_nfs "$i" sh -ec '
     for f in "$@"; do
       if [ ! -f "$f" ] || [ ! -r "$f" ] || [ ! -s "$f" ]; then
@@ -100,7 +104,7 @@ worker_files_check() {
         exit 1
       fi
     done
-  ' sh "$(model_in_container)/config.json" "/hf/$KIT_SUB/kit/MANIFEST" "/hf/$DATA_SUB/dsv41_token_map.json" 2>&1); then
+  ' sh "${files[@]}" 2>&1); then
     return 0
   fi
   printf '%s\n' "$out" >&2
