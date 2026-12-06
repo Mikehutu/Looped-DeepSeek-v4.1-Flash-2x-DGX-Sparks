@@ -152,15 +152,18 @@ log "Engram: $ESNAP ($(du -shL "$ESNAP" | cut -f1))"
 LOOP_ADAPTERS_DIR="$HF_CACHE/$LOOP_ADAPTERS_SUB"
 mkdir -p "$LOOP_ADAPTERS_DIR"
 for ckpt in r5a-000300 v41-000060; do
-  if [[ -s "$LOOP_ADAPTERS_DIR/$ckpt/loop.json" && -s "$LOOP_ADAPTERS_DIR/$ckpt/entry.safetensors" ]]; then
+  if [[ -s "$LOOP_ADAPTERS_DIR/$ckpt/loop.json" && -s "$LOOP_ADAPTERS_DIR/$ckpt/entry.safetensors" && -s "$LOOP_ADAPTERS_DIR/$ckpt/core/adapter.safetensors" && -s "$LOOP_ADAPTERS_DIR/$ckpt/coda/adapter.safetensors" ]]; then
     log "Loop adapter $ckpt: ready ($LOOP_ADAPTERS_DIR/$ckpt)"
   else
-    log "Downloading loop adapter $ckpt from $LOOP_ADAPTER_ID @ ${LOOP_ADAPTER_REVISION:0:8} (~140 MB)"
-    hf download "$LOOP_ADAPTER_ID" --revision "$LOOP_ADAPTER_REVISION" --cache-dir "$HF_CACHE/hub" \
-      --include "checkpoints/$ckpt/*" >/dev/null ||
-      die "could not download loop adapter $ckpt from $LOOP_ADAPTER_ID"
     asnap="$HF_CACHE/hub/models--${LOOP_ADAPTER_ID//\//--}/snapshots/$LOOP_ADAPTER_REVISION/checkpoints/$ckpt"
-    [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" ]] || die "loop adapter snapshot incomplete: $asnap"
+    log "Downloading loop adapter $ckpt from $LOOP_ADAPTER_ID @ ${LOOP_ADAPTER_REVISION:0:8} (~140 MB)"
+    if ! hf download "$LOOP_ADAPTER_ID" --revision "$LOOP_ADAPTER_REVISION" --cache-dir "$HF_CACHE/hub" \
+      --include "checkpoints/$ckpt/*" >/dev/null; then
+      [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" && -s "$asnap/core/adapter.safetensors" && -s "$asnap/coda/adapter.safetensors" ]] ||
+        die "could not download loop adapter $ckpt from $LOOP_ADAPTER_ID"
+      warn "loop adapter $ckpt: could not reach Hugging Face; using the cached snapshot already here"
+    fi
+    [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" && -s "$asnap/core/adapter.safetensors" && -s "$asnap/coda/adapter.safetensors" ]] || die "loop adapter snapshot incomplete: $asnap"
     rm -rf "$LOOP_ADAPTERS_DIR/$ckpt.new" && mkdir -p "$LOOP_ADAPTERS_DIR/$ckpt.new"
     cp -rL --no-preserve=mode "$asnap/." "$LOOP_ADAPTERS_DIR/$ckpt.new/"
     chmod -R u=rwX,go=rX "$LOOP_ADAPTERS_DIR/$ckpt.new"
