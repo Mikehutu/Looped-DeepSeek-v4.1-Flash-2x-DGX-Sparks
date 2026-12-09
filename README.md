@@ -27,16 +27,18 @@ Full per-problem tables, bilateral A-B-A latency/TTFT proofs, paired-flip statis
 
 ---
 
-## What This Recipe Adds (`zig/patches/0069..0073` + Automation)
+## What This Recipe Adds (`zig/patches/0069..0075` + Automation)
 
 Built on top of TensorFold (`fbbc971`) + upstream 2× Spark patches (`0001..0068`):
 
 1. **`0069-dsv41-recurrent-loop.patch`:** Native CUDA recurrent-depth core (`L24..35` × `T`) + `LoopCD-Hidden` contrast nudge before coda `L36`, isolated per-pass 144-row SWA rings, full 1M context, CUDA graphs (`GRAPHS=1`), and lossless DSpark (`DRAFTS=1`).
 2. **`0070-dsv41-adaptive-loop.patch`:** Dual CUDA graphs (`Graphs.Key.mode`) and `TF_DS_LOOP_MODE=effort_think` (loop only during `<think>` on `reasoning_effort: "high" | "xhigh" | "max"`, stock `T=1` speed everywhere else and immediately after `</think>`) + isolated `T=1`/`T=2` prefix caching.
 3. **`0071-dsv41-api-hardening.patch`:** Full `/v1/chat/completions` `logprobs` + `top_logprobs` (`0..20`, `0.0` drift vs serial/stream) and deterministic `FLAG_EXACT` `json_object`/`json_schema` enforcement with zero-buffering markdown fence stripping (rebased cleanly with `0065` DSML hold streaming).
-4. **`0072-dsv41-dspark-bridge.patch`:** Pre-coda hidden-state bridge hooks + `dr.at` ring-bound fix for lossless DSpark under recurrent depth.
+4. **`0072-dsv41-dspark-bridge.patch`:** `dr.at` ring-bound fix for lossless DSpark prefill absorb under recurrent depth, `TF_DS_LOOP_MODE=effort_any`, and opt-in `TF_DS_DRAFT_BRIDGE_DIR` / `TF_DS_DUMP_FEATS_DIR` research hooks (off by default).
 5. **`0073-dsv41-v41-bf16-lora.patch`:** Pre-scaled IEEE-754 RNE BF16 Tensor-Core `cublasGemmEx` (`beta=1.0`, `CUBLAS_COMPUTE_32F`), `cublasGemmStridedBatchedEx` (`wo_a` 4-group fusion), `(wq_a, wkv)` & `(w1, w3)` `A`-matrix fusion (`14` GEMMs/layer), subset `coda=[36,37]` frozen readout, and `TF_DS_LOOP=3` support.
-6. **Turnkey presets & adapter staging (`scripts/loop.sh`, `scripts/prepare.sh`):** Automatically downloads `r5a-000300` and `v41-000060` (~140 MB each) from [`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash), exposes them to rank 1 over NFS, defaults to `CONTEXT=1048576` / `MAX_TOKENS=65536` / `LOOP_PRESET=r5a`, and verifies `tf.recipe.loop` across both ranks.
+6. **`0074-dsv41-loop-spill-ram-opt.patch` (by [@WujiangSH](https://github.com/WujiangSH), [#1](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks/pull/1)):** NVMe Spill v2 + loop support with cross-effort `loopAgnosticSnap` prefix-cache sharing, ~183 MiB/rank loop arena recovery, shared-expert EXL3 drop + fused `_sparse_attn_merge_rot2` on LoRA layers, and vectorized `dsv41_ops.cu` loop kernels.
+7. **`0075-dsv41-graph-dedup-lora-fusion.patch` (by [@WujiangSH](https://github.com/WujiangSH), [#2](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks/pull/2)):** CUDA graph stretch deduplication (`-33.3%` graph keys under mixed traffic), lean `loopAgnosticSnap` snapshots (`-20.9%` state size / `+27%` RAM prompt cache capacity), LoRA-aware & loop-wrap L2 prefetch, fused rank-16 LoRA B-projections (`-48` launches/step), optional `TF_DS_MAIN_CPUS` affinity, and `LOOP_GUARD=0|1`.
+8. **Turnkey presets & adapter staging (`scripts/loop.sh`, `scripts/prepare.sh`):** Automatically downloads `r5a-000300` and `v41-000060` (~140 MB each) from [`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash), exposes them to rank 1 over NFS, defaults to `CONTEXT=1048576` / `MAX_TOKENS=65536` / `LOOP_PRESET=r5a`, and verifies `tf.recipe.loop` across both ranks.
 
 ---
 
@@ -84,7 +86,8 @@ sudo loginctl enable-linger "$USER"
 | `WORKER` | *(required)* | SSH target for rank 1 (`user@<cx7-or-lan-ip>`); optional `FABRIC_PEER` for CX7 link IP |
 | `LOOP_PRESET` | `r5a` | `r5a` (`T=2`, `R5-A@300`), `v41_t3` (`T=3`, `v41-000060`), `v41_t2` (`T=2`, `v41-000060`), or `stock` (`T=1`) |
 | `CONTEXT`, `MAX_TOKENS` | `1048576`, `65536` | Full 1M context window and 64K default reply budget |
-| `TF_DS_LOOP_MODE` | `effort_think` | `effort_think` (loop `<think>` on `high`/`xhigh`/`max` only), `always`, `auto`, `effort`, `think` |
+| `TF_DS_LOOP_MODE` | `effort_think` | `effort_think` (loop `<think>` on `high`/`xhigh`/`max` only), `effort_any`, `always`, `auto`, `effort`, `think` |
+| `LOOP_GUARD` | `0` | `1`: detect short exact repetition cycles inside `<think>` and close `</think>` cleanly (`--loop-guard`) |
 | `TF_DS_LOOP_CD_OMEGA` | `0.15` | `LoopCD-Hidden` contrast weight (`0.15` calibrated for EXL3 `2.9-bpw`) |
 | `TF_DS_LORA_FP32` | `0` | `0`: fused BF16 Tensor-Core LoRA (default); `1`: legacy FP32 `sgemm` fallback |
 | `PARALLEL`, `DRAFTS` | `4`, `1` | Concurrent streams and lossless DSpark speculative decoding |
@@ -97,15 +100,15 @@ sudo loginctl enable-linger "$USER"
 ## Documentation & Verification
 
 - **[Recurrent-depth benchmarks & raw evidence](docs/recurrent-depth-benchmarks.md)** ([`docs/evidence/`](docs/evidence/)): 3-way tables, bilateral A-B-A speed proofs, per-problem `lcb53` & `Agentic19` receipts
-- **[Patch stack (`0001..0073`)](zig/patches/README.md):** Every engine patch, flag, and default
-- **Offline self-tests (`192/192` PASS):** `bash scripts/loop_test.sh && bash scripts/port_test.sh && python3 scripts/test_scripts.py`
+- **[Patch stack (`0001..0075`)](zig/patches/README.md):** Every engine patch, flag, and default
+- **Offline self-tests (`200/200` PASS):** `bash scripts/loop_test.sh && bash scripts/port_test.sh && python3 scripts/test_scripts.py`
 - **Setup & ops guides:** [`docs/requirements.md`](docs/requirements.md) · [`docs/configuration.md`](docs/configuration.md) · [`docs/memory-and-safety.md`](docs/memory-and-safety.md) · [`docs/systemd.md`](docs/systemd.md)
 
 ---
 
 ## Credits & License
 
-Recipe scripts, documentation, and patches `0069..0073`: **Apache-2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). Model weights and adapters retain their respective licenses.
+Recipe scripts, documentation, and patches `0069..0075`: **Apache-2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). Model weights and adapters retain their respective licenses.
 
 Built on the work of:
 - **[DeepSeek](https://huggingface.co/deepseek-ai)** — DeepSeek-V4.1-Flash-1017, DSpark draft blocks, and Engram tables (MIT).
@@ -113,5 +116,6 @@ Built on the work of:
 - **[Mia's AI Lab](https://github.com/MiaAI-Lab)** — `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw` quantization and the upstream 2× DGX Spark recipe foundation (`0001..0068`, scripts, docs).
 - **[TensorFold](https://github.com/ashhart/TensorFold)** (Ash Hart & contributors) and **[BertholomusAI (@bertholomus)](https://github.com/bertholomus)** — native Zig/CUDA engine, `dsv41` TP=2 family, RDMA ring, and kernel kit (Apache-2.0).
 - **[turboderp](https://github.com/turboderp-org/exllamav3)** — ExLlamaV3 quantization format (MIT).
+- **[Wu Jiang (@WujiangSH)](https://github.com/WujiangSH)** — patches `0074`–`0075` (Spill v2 + loop support, RAM recovery, CUDA graph deduplication, fused rank-16 LoRA B-projections, `TF_DS_MAIN_CPUS`, and `LOOP_GUARD`).
 
 Full upstream contributor and commit credits: [`CREDITS.md`](CREDITS.md).
